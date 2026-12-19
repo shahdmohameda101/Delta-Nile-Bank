@@ -1,8 +1,25 @@
 import streamlit as st
+import numpy as np
 import pandas as pd
 from decision_matrix import run_decision_matrix
 from topsis import run_topsis
+from ahp import build_matrix, run_ahp
 import plotly.graph_objects as go
+
+# Saaty scale options for AHP pairwise comparisons
+SAATY_OPTIONS = [9, 7, 5, 3, 1, 1 / 3, 1 / 5, 1 / 7, 1 / 9]
+SAATY_WORDS = {9: "extremely", 7: "very strongly", 5: "strongly", 3: "moderately"}
+WEIGHT_MODES = ["Enter manually", "Derive with AHP"]
+
+
+def saaty_label(v, a, b):
+    """Readable label for a Saaty value comparing criterion a against criterion b."""
+    if v == 1:
+        return "Equally important"
+    if v > 1:
+        return f"{a} is {SAATY_WORDS[round(v)]} more important"
+    return f"{b} is {SAATY_WORDS[round(1 / v)]} more important"
+
 
 st.set_page_config(
     page_title="Alignex — Decision Support System",
@@ -152,14 +169,14 @@ if "selected_methods" not in st.session_state:
     st.session_state.selected_methods = {"Decision Matrix": True, "TOPSIS": True}
 
 if "criteria" not in st.session_state:
-        st.session_state.criteria = pd.DataFrame([
-            {"Criterion": "Security",                   "Type": "benefit", "Unit": "score 1-10", "Weight (%)": 25.0},
-            {"Criterion": "Cost",                       "Type": "cost",    "Unit": "M EGP",      "Weight (%)": 20.0},
-            {"Criterion": "Scalability",                "Type": "benefit", "Unit": "score 1-10", "Weight (%)": 15.0},
-            {"Criterion": "Risk",                       "Type": "cost",    "Unit": "score 1-10", "Weight (%)": 15.0},
-            {"Criterion": "Expected Profit",            "Type": "benefit", "Unit": "M EGP/yr",   "Weight (%)": 15.0},
-            {"Criterion": "Implementation Time",        "Type": "cost",    "Unit": "months",     "Weight (%)": 10.0},
-        ])
+    st.session_state.criteria = pd.DataFrame([
+        {"Criterion": "Security",                   "Type": "benefit", "Unit": "score 1-10", "Weight (%)": 25.0},
+        {"Criterion": "Cost",                       "Type": "cost",    "Unit": "M EGP",      "Weight (%)": 20.0},
+        {"Criterion": "Scalability",                "Type": "benefit", "Unit": "score 1-10", "Weight (%)": 15.0},
+        {"Criterion": "Risk",                       "Type": "cost",    "Unit": "score 1-10", "Weight (%)": 15.0},
+        {"Criterion": "Expected Profit",            "Type": "benefit", "Unit": "M EGP/yr",   "Weight (%)": 15.0},
+        {"Criterion": "Implementation Time",        "Type": "cost",    "Unit": "months",     "Weight (%)": 10.0},
+    ])
 if "matrix_values" not in st.session_state:
     st.session_state.matrix_values = {
         "Global Bank Suite": {"Security": 9.0, "Cost": 320.0, "Scalability": 9.0,  "Risk": 6.0, "Expected Profit": 140.0, "Implementation Time": 18.0},
@@ -169,6 +186,16 @@ if "matrix_values" not in st.session_state:
     }
 if "results" not in st.session_state:
     st.session_state.results = None
+if "results_ahp" not in st.session_state:
+    st.session_state.results_ahp = None
+if "ahp_result" not in st.session_state:
+    st.session_state.ahp_result = None
+if "ahp_pairs" not in st.session_state:
+    st.session_state.ahp_pairs = {}          # remembers AHP comparisons between visits to Step 3
+if "weights_used" not in st.session_state:
+    st.session_state.weights_used = None
+if "weight_mode_saved" not in st.session_state:
+    st.session_state.weight_mode_saved = WEIGHT_MODES[0]
 
 # ==========================================
 # Sidebar: Alignex + Navigation + Summary
@@ -322,6 +349,8 @@ elif st.session_state.step == 2:
             )
             st.caption("Output: Closeness coefficient C (0 – 1, higher is better)")
 
+    st.info("Criteria weights can be entered manually or derived with AHP (pairwise comparisons) in Step 03.")
+
     active_count = sum(st.session_state.selected_methods.values())
     if active_count == 1:
         st.warning("We recommend selecting both methods so Alignex can cross-check the result.")
@@ -343,6 +372,7 @@ elif st.session_state.step == 2:
 # ==========================================
 elif st.session_state.step == 3:
     st.session_state.results = None
+    st.session_state.results_ahp = None
     st.markdown("""
     <div class="step-hero">
         <span class="step-badge">Step 03 of 04</span>
@@ -375,15 +405,68 @@ elif st.session_state.step == 3:
         crit_df = st.session_state.criteria.copy()
         crit_df["Criterion"] = crit_df["Criterion"].fillna("").astype(str).str.strip()
         crit_df = crit_df[crit_df["Criterion"] != ""].reset_index(drop=True)
-        total_w = float(pd.to_numeric(crit_df["Weight (%)"], errors="coerce").fillna(0).sum())
 
-        st.progress(min(total_w / 100.0, 1.0))
-        if abs(total_w - 100.0) < 1e-6:
-            st.success(f"Total weight: {total_w:g}% (Balanced)")
-        elif total_w > 0:
-            st.warning(f"Total weight: {total_w:g}% (Will be scaled automatically to 100%)")
+        # Weight source: manual entry or AHP
+        weight_mode = st.radio(
+            "How do you want to set the weights?",
+            WEIGHT_MODES,
+            index=WEIGHT_MODES.index(st.session_state.weight_mode_saved),
+            horizontal=True,
+        )
+        st.session_state.weight_mode_saved = weight_mode
+        st.session_state.ahp_result = None
+
+        if weight_mode == "Enter manually":
+            total_w = float(pd.to_numeric(crit_df["Weight (%)"], errors="coerce").fillna(0).sum())
+            st.progress(min(total_w / 100.0, 1.0))
+            if abs(total_w - 100.0) < 1e-6:
+                st.success(f"Total weight: {total_w:g}% (Balanced)")
+            elif total_w > 0:
+                st.warning(f"Total weight: {total_w:g}% (Will be scaled automatically to 100%)")
+            else:
+                st.error("Total weight must be greater than 0%.")
         else:
-            st.error("Total weight must be greater than 0%.")
+            ahp_names = crit_df["Criterion"].tolist()
+            if len(ahp_names) < 2 or len(set(ahp_names)) != len(ahp_names) or len(ahp_names) > 10:
+                st.warning("AHP needs between 2 and 10 criteria with unique names.")
+            else:
+                st.caption(
+                    "For each pair, choose which criterion matters more to the decision and by how much. "
+                    "The Weight (%) column above is ignored in AHP mode."
+                )
+                upper = {}
+                n_pairs = len(ahp_names) * (len(ahp_names) - 1) // 2
+                with st.expander(f"Pairwise comparisons ({n_pairs})", expanded=True):
+                    for i in range(len(ahp_names)):
+                        for j in range(i + 1, len(ahp_names)):
+                            a, b = ahp_names[i], ahp_names[j]
+                            saved = st.session_state.ahp_pairs.get((a, b), 1)
+                            if saved not in SAATY_OPTIONS:
+                                saved = 1
+                            choice = st.select_slider(
+                                f"{a}  vs  {b}",
+                                options=SAATY_OPTIONS,
+                                value=saved,
+                                format_func=lambda v, a=a, b=b: saaty_label(v, a, b),
+                                key=f"ahp_{a}__{b}",
+                            )
+                            st.session_state.ahp_pairs[(a, b)] = choice
+                            upper[(i, j)] = choice
+                ahp = run_ahp(ahp_names, build_matrix(len(ahp_names), upper))
+                st.session_state.ahp_result = ahp
+
+                st.markdown("**Derived weights**")
+                st.dataframe(
+                    (ahp["weights"] * 100).round(1).to_frame("Weight (%)"),
+                    use_container_width=True
+                )
+                if ahp["consistent"]:
+                    st.success(f"Consistency ratio = {ahp['CR']:.3f} (acceptable, below 0.10)")
+                else:
+                    st.warning(
+                        f"Consistency ratio = {ahp['CR']:.3f} (above 0.10). "
+                        "Your comparisons contradict each other; please revise them."
+                    )
 
     # Build Dynamic Decision Matrix from Alternatives + Criteria
     alt_names = [
@@ -429,7 +512,8 @@ elif st.session_state.step == 3:
             for _, r in matrix_df.iterrows():
                 alt = r["Alternative"]
                 st.session_state.matrix_values[alt] = {c: float(r[c]) for c in crit_names}
-    if not matrix_df.empty:
+
+        if not matrix_df.empty:
             num_cols = [c for c in matrix_df.columns if c != "Alternative"]
             zero_rows = matrix_df.loc[(matrix_df[num_cols] == 0).all(axis=1), "Alternative"].tolist()
             zero_cols = [c for c in num_cols if (matrix_df[c] == 0).all()]
@@ -447,7 +531,15 @@ elif st.session_state.step == 3:
     with col_calc:
         if st.button("Calculate Results", type="primary", use_container_width=True, disabled=matrix_df.empty):
             try:
-                weights_list = pd.to_numeric(crit_df["Weight (%)"], errors="coerce").fillna(0).tolist()
+                using_ahp = st.session_state.weight_mode_saved == "Derive with AHP"
+                ahp_res = st.session_state.get("ahp_result")
+                if using_ahp:
+                    if ahp_res is None:
+                        raise ValueError("AHP needs between 2 and 10 criteria with unique names.")
+                    weights_list = (ahp_res["weights"].loc[crit_names] * 100).tolist()
+                else:
+                    weights_list = pd.to_numeric(crit_df["Weight (%)"], errors="coerce").fillna(0).tolist()
+
                 types_list = crit_df["Type"].fillna("benefit").tolist()
                 values_list = matrix_df[crit_names].astype(float).values.tolist()
 
@@ -457,7 +549,21 @@ elif st.session_state.step == 3:
                 if st.session_state.selected_methods.get("TOPSIS"):
                     res_bundle["topsis"] = run_topsis(crit_names, alt_names, weights_list, types_list, values_list)
 
+                # Safety check: both methods must have received exactly the same weights
+                if "dm" in res_bundle and "topsis" in res_bundle:
+                    if not np.allclose(res_bundle["dm"]["weights"].values,
+                                       res_bundle["topsis"]["weights"].values):
+                        raise ValueError("The two methods received different weights.")
+
+                w_norm = np.array(weights_list, dtype=float)
+                w_norm = w_norm / w_norm.sum()
+                st.session_state.weights_used = pd.DataFrame(
+                    {"Type": types_list, "Weight (%)": w_norm * 100}, index=crit_names
+                )
+                st.session_state.weights_source = "AHP" if using_ahp else "Manual"
+
                 st.session_state.results = res_bundle
+                st.session_state.results_ahp = ahp_res if using_ahp else None
                 st.session_state.step = 4
                 st.rerun()
             except Exception as e:
@@ -484,7 +590,14 @@ elif st.session_state.step == 4:
         if st.button("Go to Data Input", type="primary"):
             st.session_state.step = 3
             st.rerun()
-    else: 
+    else:
+
+        # Weights source note
+        if st.session_state.get("results_ahp"):
+            ahp_cr = st.session_state.results_ahp["CR"]
+            st.caption(f"Criteria weights were derived with AHP (consistency ratio = {ahp_cr:.3f}).")
+        else:
+            st.caption("Criteria weights were entered manually.")
 
         # Hero recommendation card
         if dm and tp:
@@ -561,6 +674,24 @@ elif st.session_state.step == 4:
                         "Closeness (C)": tp["result"]["C"].round(4)
                     }).sort_values("Rank")
                     st.dataframe(tp_table, use_container_width=True, hide_index=True)
+
+        # Weights actually used (identical for every selected method)
+        wu = st.session_state.get("weights_used")
+        if wu is not None:
+            with st.container(border=True, key="card_weights"):
+                st.subheader("Criteria Weights Used")
+                st.caption(
+                    f"Source: {st.session_state.get('weights_source', 'Manual')}. "
+                    "One set of weights is calculated once and applied to every selected method."
+                )
+                wt = wu.copy()
+                wt.index.name = "Criterion"
+                wt["Weight (%)"] = wt["Weight (%)"].round(2)
+                if dm:
+                    wt["Decision Matrix (%)"] = (dm["weights"] * 100).round(2)
+                if tp:
+                    wt["TOPSIS (%)"] = (tp["weights"] * 100).round(2)
+                st.dataframe(wt, use_container_width=True)
 
         # Score comparison and criteria contribution charts
         with st.container(border=True, key="card_charts"):
@@ -659,6 +790,17 @@ elif st.session_state.step == 4:
 
         # Detailed step-by-step calculation tables
         with st.expander("Detailed Calculations"):
+            ahp_res = st.session_state.get("results_ahp")
+            if ahp_res:
+                st.markdown("**AHP — Pairwise Comparison Matrix**")
+                st.dataframe(ahp_res["matrix"].round(3), use_container_width=True)
+                st.markdown("**AHP — Derived Weights**")
+                st.dataframe(ahp_res["weights"].round(4).to_frame(name="Weight"), use_container_width=True)
+                st.caption(
+                    f"λmax = {ahp_res['lambda_max']:.3f}, CI = {ahp_res['CI']:.3f}, "
+                    f"CR = {ahp_res['CR']:.3f} "
+                    f"({'consistent' if ahp_res['consistent'] else 'inconsistent'})"
+                )
             if dm:
                 st.markdown("**Decision Matrix — Normalized Weights**")
                 st.dataframe(dm["weights"].round(4).to_frame(name="Weight"), use_container_width=True)
@@ -691,7 +833,8 @@ elif st.session_state.step == 4:
         with b_home:
             if st.button("Back to Problem", use_container_width=True):
                 st.session_state.step = 1
-                st.rerun() 
+                st.rerun()
+
 # Render live sidebar summary after all step inputs update session state
 with sidebar_summary.container():
     st.markdown("**Decision Summary**")
@@ -702,4 +845,4 @@ with sidebar_summary.container():
     st.caption(f"Company: {st.session_state.company or '—'}")
     st.caption(f"Alternatives: {valid_alt_count}")
     st.caption(f"Methods: {' + '.join(active_methods) if active_methods else '—'}")
-
+    st.caption(f"Weights: {'AHP' if st.session_state.weight_mode_saved == 'Derive with AHP' else 'Manual'}")
